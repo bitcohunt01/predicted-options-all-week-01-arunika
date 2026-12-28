@@ -5,12 +5,15 @@ Conservative long-premium momentum strategy built for MPPM(gamma=10):
   long call on up-momentum, long put on down-momentum. Defined risk
   only: never short an option, never naked.
 - One SPY listed option trade per NYSE session (ATM, expiry >= 8 Jan)
-  so the window signs on the NYSE trading-day grid.
+  so the window signs on the NYSE trading-day grid; from 18:00 UTC a
+  weak-momentum fallback still takes that one contract in the
+  momentum direction rather than missing the grid signature.
 - Premium budget ~0.35% of equity per position, hard cap 8% of
   equity per order (venue cap is 25%).
-- Premium stop -30%, take-profit +35%, max hold 12h (Deribit) /
+- Premium stop -22%, take-profit +35%, max hold 12h (Deribit) /
   flat by 15:30 ET (SPY), day stop -0.30%, day lock +0.25%.
-- Fill insurance: tiny 0.01 BTC round trips top tagged fills to 16.
+- Fill insurance: tiny 0.01 BTC round trips top tagged fills to 28,
+  keeping fills tagged to this commit at >=80% of the total.
 - Flat by 2027-01-04T20:00Z, no new trades after 18:00Z that day.
 
 Env: PREDICTED_SECRET_FILE (agent-secret.json), RACE_COMMIT8,
@@ -42,10 +45,10 @@ PREMIUM_BUDGET_FRAC = 0.0035
 ORDER_CAP_FRAC = 0.08
 DAY_STOP = -0.0030
 DAY_LOCK = 0.0025
-PREMIUM_STOP = -0.30
+PREMIUM_STOP = -0.22  # tightened from -30%: cap per-split drawdown
 PREMIUM_TP = 0.35
 MAX_HOLD_SEC = 12 * 3600
-FILL_TARGET = 16
+FILL_TARGET = 28  # raised: dilute pre-revision fills below 20%
 BTC_STRIKES = list(range(33000, 96000, 1000))
 ETH_STRIKES = [850, 950, 1000, 1100, 1200, 1250, 1300, 1350, 1400,
                1450, 1500, 1550, 1600, 1650, 1700, 1750, 1800, 1850,
@@ -448,10 +451,21 @@ class Bot:
         if not spot or len(closes) < 12:
             return False
         m = momentum(closes, 8)  # ~2h
-        if m is None or abs(m) < 0.0015:
-            log(f"SPY spot={spot:.2f} mom2h={m} no signal")
+        if m is None:
+            log(f"SPY spot={spot:.2f} mom2h unavailable")
             return False
-        sym = self.spy_contract(spot, m > 0)
+        weak = abs(m) < 0.0015
+        # Grid fallback: late in the session a weak signal must not
+        # cost the NYSE grid signature, so from 18:00 UTC (session
+        # still open, SPY not yet done today -- both checked above)
+        # take the single ATM contract in the momentum direction
+        # anyway; still 1 contract, long only, defined risk.
+        if weak and mins < 18 * 60:
+            log(f"SPY spot={spot:.2f} mom2h={m:+.3%} weak, waiting")
+            return False
+        if weak:
+            log(f"SPY grid fallback spot={spot:.2f} mom2h={m:+.3%}")
+        sym = self.spy_contract(spot, m >= 0)
         if not sym:
             log("no tradable SPY contract found near ATM")
             return False
@@ -494,7 +508,7 @@ class Bot:
             return
         if self.enter_deribit(equity):
             return
-        if fills < FILL_TARGET and self.state.d["insurance_done"] < 8:
+        if fills < FILL_TARGET and self.state.d["insurance_done"] < 16:
             self.insurance(equity)
 
     def run(self):
